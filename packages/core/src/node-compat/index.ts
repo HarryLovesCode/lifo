@@ -20,6 +20,8 @@ import * as timersModule from './timers.js';
 import type { NodeTimers } from './timers.js';
 import type { ActivityTracker } from './activity.js';
 import * as cryptoModule from './crypto.js';
+import { pbkdf2For } from './crypto-pbkdf2.js';
+import { signFor, verifyFor } from './crypto-sign.js';
 import * as zlibModule from './zlib.js';
 import * as stringDecoderModule from './string_decoder.js';
 import * as ttyModule from './tty.js';
@@ -115,6 +117,16 @@ export interface NodeContext {
   timers?: NodeTimers;
   /** The run is attached to the terminal: tty.isatty(0/1/2) is true, as in a real shell. */
   interactive?: boolean;
+}
+
+/**
+ * The run's crypto module: its callback forms of pbkdf2, sign and verify run on Web Crypto, and
+ * count as pending work while they do, so a program that only waits for one isn't ended early.
+ * `default` (what `import crypto from 'crypto'` gets) carries the same functions.
+ */
+function cryptoForRun(activity: ActivityTracker | undefined): Record<string, unknown> {
+  const tracked = { pbkdf2: pbkdf2For(activity), sign: signFor(activity), verify: verifyFor(activity) };
+  return { ...mutableModule(cryptoModule), ...tracked, default: { ...cryptoModule.default, ...tracked } };
 }
 
 export function createModuleMap(ctx: NodeContext): Record<string, () => unknown> {
@@ -356,7 +368,7 @@ export function createModuleMap(ctx: NodeContext): Record<string, () => unknown>
     },
     timers: () => ctx.timers ?? timersModule,
     'timers/promises': () => timersModule.createTimersPromises(ctx.timers ?? timersModule),
-    crypto: () => mutableModule(cryptoModule),
+    crypto: () => cryptoForRun(ctx.activity),
     zlib: () => mutableModule(zlibModule),
     string_decoder: () => mutableModule(stringDecoderModule),
     tty: () => {

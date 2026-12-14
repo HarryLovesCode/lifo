@@ -13,6 +13,7 @@ import {
   KeyObject,
   secretBytes,
 } from './crypto-keys.js';
+import { pbkdf2For, pbkdf2Js } from './crypto-pbkdf2.js';
 import { createSign, createVerify, sign, verify } from './crypto-sign.js';
 import { encodeOutput } from './crypto-util.js';
 
@@ -262,45 +263,14 @@ export function pbkdf2Sync(
   keylen: number,
   digest: string,
 ): Buffer {
-  const algo = hashAlgo(digest);
-  const pads = hmacPads(algo, toBytes(password));
-  const s = toBytes(salt);
-  const out = new Uint8Array(keylen);
-  const block = new Uint8Array(s.length + 4);
-  block.set(s);
-  for (let i = 1, written = 0; written < keylen; i++) {
-    block[s.length] = i >>> 24;
-    block[s.length + 1] = (i >>> 16) & 0xff;
-    block[s.length + 2] = (i >>> 8) & 0xff;
-    block[s.length + 3] = i & 0xff;
-    let u = hmacWith(algo, pads, block);
-    const t = u.slice();
-    for (let n = 1; n < iterations; n++) {
-      u = hmacWith(algo, pads, u);
-      for (let j = 0; j < t.length; j++) t[j] ^= u[j];
-    }
-    const take = Math.min(t.length, keylen - written);
-    out.set(t.subarray(0, take), written);
-    written += take;
-  }
-  return Buffer.from(out);
+  return Buffer.from(pbkdf2Js(hashAlgo(digest), toBytes(password), toBytes(salt), iterations, keylen));
 }
 
-export function pbkdf2(
-  password: string | ArrayBufferView | ArrayBuffer,
-  salt: string | ArrayBufferView | ArrayBuffer,
-  iterations: number,
-  keylen: number,
-  digest: string,
-  callback: (err: Error | null, key?: Buffer) => void,
-): void {
-  try {
-    const key = pbkdf2Sync(password, salt, iterations, keylen, digest);
-    queueMicrotask(() => callback(null, key));
-  } catch (err) {
-    queueMicrotask(() => callback(err as Error));
-  }
-}
+/**
+ * The callback form, on Web Crypto where it can be (crypto-pbkdf2.ts). This module-level one is
+ * for code outside a box run; a run's `require('crypto').pbkdf2` also keeps the run alive.
+ */
+export const pbkdf2 = pbkdf2For(undefined);
 
 export function timingSafeEqual(a: ArrayBufferView, b: ArrayBufferView): boolean {
   const x = toBytes(a);

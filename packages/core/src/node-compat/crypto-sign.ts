@@ -1,24 +1,33 @@
 /**
  * Node's one-shot crypto.sign/verify and the createSign/createVerify objects, for RSA (PKCS#1 v1.5
- * and PSS), ECDSA (P-256/P-384/P-521, DER or IEEE P1363) and Ed25519, in synchronous JS.
+ * and PSS), ECDSA (P-256/P-384/P-521, DER or IEEE P1363) and Ed25519. The synchronous forms run in
+ * JS, as Node's do on the calling thread; the callback forms of sign/verify run on Web Crypto
+ * where it can do exactly what Node does (crypto-subtle.ts), so they don't block the box.
  */
+import type { ActivityTracker } from './activity.js';
 import { EventEmitter } from './events.js';
 import { children, der, parseDer, readUint } from './crypto-asn1.js';
 import { ecdsaSign, ecdsaVerify, type EcSignature } from './crypto-ec.js';
 import { ed25519Sign, ed25519Verify } from './crypto-ed25519.js';
-import { normalizeDigest, type DigestAlgo } from './crypto-hash.js';
-import { publicPart, type AsymKey } from './crypto-key-codec.js';
+import { DIGEST_LEN, normalizeDigest, type DigestAlgo } from './crypto-hash.js';
+import { publicPart, writeJwk, type AsymKey } from './crypto-key-codec.js';
 import { asymmetricOf, isCryptoKey, KeyObject, privateKeyFrom, publicOrPrivateKeyFrom } from './crypto-keys.js';
 import {
+	modulusBytes,
 	SALTLEN_AUTO,
+	SALTLEN_AUTO_DIGEST_MAX,
+	SALTLEN_DIGEST,
+	SALTLEN_MAX,
 	SALTLEN_MAX_SIGN,
 	signPkcs1,
 	signPss,
 	verifyPkcs1,
 	verifyPss,
 } from './crypto-rsa.js';
+import { cachedKey, runCallback, subtleCrypto, webCryptoHash, type Callback } from './crypto-subtle.js';
 import {
 	bigToBytes,
+	bitLength,
 	bytesOf,
 	bytesToBig,
 	encodeOutput,
@@ -172,7 +181,116 @@ function signKeyRequired(key: unknown): void {
 	if (key === undefined || key === null) throw nodeError(Error, 'ERR_CRYPTO_SIGN_KEY_REQUIRED', 'No key provided to sign');
 }
 
-type Callback<T> = (err: Error | null, result?: T) => void;
+// ── The callback forms on Web Crypto (crypto-subtle.ts) ──
+
+interface SubtlePlan {
+	/** The cache id of the imported key: its use, algorithm and (for RSA) hash. */
+	id: string;
+	importAlg: Algorithm | RsaHashedImportParams | EcKeyImportParams;
+	params: Algorithm | RsaPssParams | EcdsaParams;
+}
+
+/**
+ * How Web Crypto does this signature, or null when it can't do exactly what Node does (MD5,
+ * paddings other than PKCS#1 v1.5 and PSS, PSS verification with automatic salt length, a key
+ * too small for the digest or salt, a digest given for Ed25519): the JS code answers those,
+ * errors included.
+ */
+function subtlePlan(key: AsymKey, algo: DigestAlgo | null, opts: SigOptions, use: 'sign' | 'verify'): SubtlePlan | null {
+	if (key.kind === 'ed25519') {
+		if (algo !== null) return null;
+		return { id: `${use}:Ed25519`, importAlg: { name: 'Ed25519' }, params: { name: 'Ed25519' } };
+	}
+	const digest = algo ?? 'sha256';
+	const hash = webCryptoHash(digest);
+	if (!hash) return null;
+	if (key.kind === 'ec') {
+		return { id: `${use}:ECDSA:${key.curve.name}`, importAlg: { name: 'ECDSA', namedCurve: key.curve.name }, params: { name: 'ECDSA', hash } };
+	}
+	let padding: number;
+	try {
+		padding = rsaPadding(opts.padding);
+	} catch {
+		return null;
+	}
+	const hLen = DIGEST_LEN[digest];
+	if (padding === RSA_PKCS1_PADDING) {
+		// EMSA-PKCS1-v1_5 needs DigestInfo (at most 19 + hLen bytes) plus 11 bytes of padding.
+		if (modulusBytes(key.pub) < hLen + 19 + 11) return null;
+		return { id: `${use}:RSASSA-PKCS1-v1_5:${hash}`, importAlg: { name: 'RSASSA-PKCS1-v1_5', hash }, params: { name: 'RSASSA-PKCS1-v1_5' } };
+	}
+	const emLen = Math.ceil((bitLength(key.pub.n) - 1) / 8);
+	const max = emLen - hLen - 2;
+	const salt = opts.saltLength ?? (use === 'sign' ? SALTLEN_MAX_SIGN : SALTLEN_AUTO);
+	let saltLength: number;
+	if (salt === SALTLEN_DIGEST) saltLength = hLen;
+	else if (salt === SALTLEN_MAX) saltLength = max;
+	else if (use === 'sign' && salt === SALTLEN_MAX_SIGN) saltLength = max;
+	else if (use === 'sign' && salt === SALTLEN_AUTO_DIGEST_MAX) saltLength = Math.min(hLen, max);
+	else if (salt >= 0) saltLength = salt;
+	else return null; // verification with automatic salt length (-2, -4), or an invalid value
+	if (saltLength < 0 || emLen < hLen + saltLength + 2) return null;
+	return { id: `${use}:RSA-PSS:${hash}`, importAlg: { name: 'RSA-PSS', hash }, params: { name: 'RSA-PSS', saltLength } };
+}
+
+function importFor(subtle: SubtleCrypto, owner: KeyObject, key: AsymKey, plan: SubtlePlan, use: 'sign' | 'verify'): Promise<CryptoKey> {
+	return cachedKey(owner, plan.id, () => subtle.importKey('jwk', writeJwk(key, use === 'sign') as JsonWebKey, plan.importAlg, false, [use]));
+}
+
+function signViaSubtle(
+	owner: KeyObject,
+	key: AsymKey,
+	algo: DigestAlgo | null,
+	data: Uint8Array<ArrayBuffer>,
+	opts: SigOptions,
+): (() => Promise<Buffer>) | null {
+	const subtle = subtleCrypto();
+	const plan = subtle && subtlePlan(key, algo, opts, 'sign');
+	if (!subtle || !plan) return null;
+	return () =>
+		importFor(subtle, owner, key, plan, 'sign')
+			.then((cryptoKey) => subtle.sign(plan.params, cryptoKey, data))
+			.then((result) => {
+				let sig: Uint8Array = new Uint8Array(result);
+				if (key.kind === 'ec') {
+					// Web Crypto's ECDSA signature is r || s (IEEE P1363); Node's default is DER.
+					const size = key.curve.size;
+					if (sig.length !== 2 * size) throw new Error('Web Crypto returned an ECDSA signature of the wrong length');
+					if (opts.dsaEncoding === 'der') {
+					const rs = { r: bytesToBig(sig.subarray(0, size)), s: bytesToBig(sig.subarray(size)) };
+					sig = encodeEcSig(rs, size, 'der');
+				}
+				}
+				return encodeOutput(sig) as Buffer;
+			});
+}
+
+function verifyViaSubtle(
+	owner: KeyObject,
+	key: AsymKey,
+	algo: DigestAlgo | null,
+	data: Uint8Array<ArrayBuffer>,
+	sig: Uint8Array<ArrayBuffer>,
+	opts: SigOptions,
+): (() => Promise<boolean>) | null {
+	const subtle = subtleCrypto();
+	const plan = subtle && subtlePlan(key, algo, opts, 'verify');
+	if (!subtle || !plan) return null;
+	let signature = sig;
+	if (key.kind === 'ec') {
+		// Web Crypto takes r || s. A signature that doesn't decode, or whose r or s is out of
+		// range, is false without any arithmetic: the JS code says so.
+		const decoded = decodeEcSig(sig, key.curve.size, opts.dsaEncoding);
+		const { n, size } = key.curve;
+		if (!decoded || decoded.r < 1n || decoded.r >= n || decoded.s < 1n || decoded.s >= n) return null;
+		signature = new Uint8Array(2 * size);
+		signature.set(bigToBytes(decoded.r, size));
+		signature.set(bigToBytes(decoded.s, size), size);
+	} else if (key.kind === 'rsa' ? sig.length !== modulusBytes(key.pub) : sig.length !== 64) {
+		return null; // a signature of the wrong length is false; the JS code says so
+	}
+	return () => importFor(subtle, owner, key, plan, 'verify').then((cryptoKey) => subtle.verify(plan.params, cryptoKey, signature, data));
+}
 
 export interface SignFunction {
 	(algorithm: string | null | undefined, data: BinaryLike, key: unknown): Buffer;
@@ -184,48 +302,54 @@ export interface VerifyFunction {
 	(algorithm: string | null | undefined, data: BinaryLike, key: unknown, signature: ArrayBufferView, callback: Callback<boolean>): void;
 }
 
-/** Node's callback forms: the result, or the error, arrives after the call has returned. */
-function later<T>(callback: Callback<T>, run: () => T): void {
-	let result: T;
-	try {
-		result = run();
-	} catch (err) {
-		queueMicrotask(() => callback(err as Error));
-		return;
-	}
-	queueMicrotask(() => callback(null, result));
+/**
+ * crypto.sign for a run. Without a callback it signs now in JS, as Node does synchronously. With
+ * one it checks its arguments now (throwing as Node does), copies the data, and signs on Web
+ * Crypto where it can; the pending signature keeps the run alive (`activity`).
+ */
+export function signFor(activity: ActivityTracker | undefined): SignFunction {
+	return function sign(algorithm: string | null | undefined, data: BinaryLike, key: unknown, callback?: Callback<Buffer>): Buffer | void {
+		checkCallback(callback);
+		signKeyRequired(key);
+		const algo = oneShotDigest(algorithm);
+		const bytes = dataBytes(data);
+		const opts = sigOptions(key);
+		const owner = privateKeyFrom(keyPart(key));
+		const material = asymmetricOf(owner, false);
+		if (!callback) return encodeOutput(signWith(material, algo, bytes, opts)) as Buffer;
+		const copy = bytes.slice();
+		const viaJs = () => encodeOutput(signWith(material, algo, copy, opts)) as Buffer;
+		runCallback(callback, activity, signViaSubtle(owner, material, algo, copy, opts), viaJs);
+	} as SignFunction;
 }
 
-export const sign = function sign(algorithm: string | null | undefined, data: BinaryLike, key: unknown, callback?: Callback<Buffer>): Buffer | void {
-	checkCallback(callback);
-	signKeyRequired(key);
-	const algo = oneShotDigest(algorithm);
-	const bytes = dataBytes(data);
-	const opts = sigOptions(key);
-	const material = asymmetricOf(privateKeyFrom(keyPart(key)), false);
-	if (!callback) return encodeOutput(signWith(material, algo, bytes, opts)) as Buffer;
-	const copy = bytes.slice();
-	later(callback, () => encodeOutput(signWith(material, algo, copy, opts)) as Buffer);
-} as SignFunction;
+/** crypto.verify for a run; see signFor. */
+export function verifyFor(activity: ActivityTracker | undefined): VerifyFunction {
+	return function verify(
+		algorithm: string | null | undefined,
+		data: BinaryLike,
+		key: unknown,
+		signature: ArrayBufferView,
+		callback?: Callback<boolean>,
+	): boolean | void {
+		checkCallback(callback);
+		const algo = oneShotDigest(algorithm);
+		const bytes = dataBytes(data);
+		const opts = sigOptions(key);
+		const owner = publicOrPrivateKeyFrom(keyPart(key));
+		const material = publicPart(asymmetricOf(owner, true));
+		const sig = signatureBytes(signature);
+		if (!callback) return verifyWith(material, algo, bytes, sig, opts);
+		const dataCopy = bytes.slice();
+		const sigCopy = sig.slice();
+		const viaJs = () => verifyWith(material, algo, dataCopy, sigCopy, opts);
+		runCallback(callback, activity, verifyViaSubtle(owner, material, algo, dataCopy, sigCopy, opts), viaJs);
+	} as VerifyFunction;
+}
 
-export const verify = function verify(
-	algorithm: string | null | undefined,
-	data: BinaryLike,
-	key: unknown,
-	signature: ArrayBufferView,
-	callback?: Callback<boolean>,
-): boolean | void {
-	checkCallback(callback);
-	const algo = oneShotDigest(algorithm);
-	const bytes = dataBytes(data);
-	const opts = sigOptions(key);
-	const material = publicPart(asymmetricOf(publicOrPrivateKeyFrom(keyPart(key)), true));
-	const sig = signatureBytes(signature);
-	if (!callback) return verifyWith(material, algo, bytes, sig, opts);
-	const dataCopy = bytes.slice();
-	const sigCopy = sig.slice();
-	later(callback, () => verifyWith(material, algo, dataCopy, sigCopy, opts));
-} as VerifyFunction;
+/** The module-level sign and verify, for code outside a box run (no pending-work tracking). */
+export const sign: SignFunction = signFor(undefined);
+export const verify: VerifyFunction = verifyFor(undefined);
 
 function invalidState(): Error {
 	return nodeError(Error, 'ERR_CRYPTO_INVALID_STATE', 'Not initialised');
