@@ -195,6 +195,13 @@ export const typesImpl = {
   isProxy: () => false,
   isModuleNamespaceObject: (v: unknown) => Object.prototype.toString.call(v) === '[object Module]',
   isArray: Array.isArray,
+  /** A node:crypto KeyObject (crypto-keys.ts brands the class; jose's key checks call this). */
+  isKeyObject: (v: unknown) => typeof v === 'object' && v !== null && (v as Record<symbol, unknown>)[Symbol.for('lifo.crypto.KeyObject')] === true,
+  /** A Web Crypto CryptoKey from the platform's crypto.subtle. */
+  isCryptoKey: (v: unknown) => {
+    const CK = (globalThis as { CryptoKey?: new () => object }).CryptoKey;
+    return typeof CK === 'function' && v instanceof CK;
+  },
 };
 
 // In Node, `util.types` is a namespace object, not a function.

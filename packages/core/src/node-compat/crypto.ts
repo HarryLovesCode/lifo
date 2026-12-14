@@ -1,6 +1,18 @@
 import { Buffer } from './buffer.js';
 import { EventEmitter } from './events.js';
 import { DIGESTS, digestBytes, hmacPads, hmacWith, normalizeDigest, toHex, type DigestAlgo } from './crypto-hash.js';
+import {
+  createPrivateKey,
+  createPublicKey,
+  createSecretKey,
+  generateKey,
+  generateKeyPair,
+  generateKeyPairSync,
+  generateKeySync,
+  isCryptoKey,
+  KeyObject,
+  secretBytes,
+} from './crypto-keys.js';
 import { encodeOutput } from './crypto-util.js';
 
 // Web Crypto fills at most 65536 bytes per call; Node's random functions have no such limit.
@@ -156,6 +168,21 @@ export function getRandomValues<T extends ArrayBufferView>(array: T): T {
 
 export const subtle = crypto.subtle;
 
+/** Node's `crypto.webcrypto`: the platform's Web Crypto (jose reads `webcrypto.CryptoKey` from it). */
+export const webcrypto = globalThis.crypto;
+
+/** The OpenSSL constants the signature options use (values as in Node). */
+export const constants = Object.freeze({
+  RSA_PKCS1_PADDING: 1,
+  RSA_NO_PADDING: 3,
+  RSA_PKCS1_OAEP_PADDING: 4,
+  RSA_X931_PADDING: 5,
+  RSA_PKCS1_PSS_PADDING: 6,
+  RSA_PSS_SALTLEN_DIGEST: -1,
+  RSA_PSS_SALTLEN_MAX_SIGN: -2,
+  RSA_PSS_SALTLEN_AUTO: -2,
+});
+
 // ── Sync one-shot hash (Node.js 21+ crypto.hash) ──
 // crypto.subtle.digest is async-only, so the hashes are pure JS (crypto-hash.ts).
 // This covers the common case: Vite calls crypto.hash('sha256', data, 'hex').
@@ -188,12 +215,19 @@ const hashAlgo = (algorithm: string): DigestAlgo => {
   return algo;
 };
 
+/** An HMAC key: bytes, a string, or a secret KeyObject (jose passes one). Never a public/private key. */
+function hmacKey(key: string | ArrayBufferView | ArrayBuffer | KeyObject): Uint8Array {
+  if (key instanceof KeyObject) return secretBytes(key);
+  if (isCryptoKey(key)) return secretBytes(KeyObject.from(key));
+  return toBytes(key);
+}
+
 class Hmac extends EventEmitter {
   private chunks: Uint8Array[] = [];
   private pads: { ipad: Uint8Array; opad: Uint8Array };
-  constructor(private algo: DigestAlgo, key: string | ArrayBufferView | ArrayBuffer) {
+  constructor(private algo: DigestAlgo, key: string | ArrayBufferView | ArrayBuffer | KeyObject) {
     super();
-    this.pads = hmacPads(algo, toBytes(key));
+    this.pads = hmacPads(algo, hmacKey(key));
   }
   update(data: string | ArrayBufferView | ArrayBuffer, encoding?: string): this {
     this.chunks.push(toBytes(data, encoding));
@@ -216,7 +250,7 @@ class Hmac extends EventEmitter {
   }
 }
 
-export function createHmac(algorithm: string, key: string | ArrayBufferView | ArrayBuffer): Hmac {
+export function createHmac(algorithm: string, key: string | ArrayBufferView | ArrayBuffer | KeyObject): Hmac {
   return new Hmac(hashAlgo(algorithm), key);
 }
 
@@ -276,7 +310,14 @@ export function timingSafeEqual(a: ArrayBufferView, b: ArrayBufferView): boolean
   return diff === 0;
 }
 
+export {
+  KeyObject, createSecretKey, createPrivateKey, createPublicKey,
+  generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
+};
+
 export default {
   randomBytes, randomFillSync, randomFill, randomUUID, createHash, createHmac, pbkdf2Sync, pbkdf2, timingSafeEqual, randomInt,
-  getRandomValues, subtle, hash, getHashes,
+  getRandomValues, subtle, webcrypto, constants, hash, getHashes,
+  KeyObject, createSecretKey, createPrivateKey, createPublicKey,
+  generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
 };
