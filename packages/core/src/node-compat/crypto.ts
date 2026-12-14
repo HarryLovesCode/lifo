@@ -13,6 +13,7 @@ import {
   KeyObject,
   secretBytes,
 } from './crypto-keys.js';
+import { createSign, createVerify, sign, verify } from './crypto-sign.js';
 import { encodeOutput } from './crypto-util.js';
 
 // Web Crypto fills at most 65536 bytes per call; Node's random functions have no such limit.
@@ -311,13 +312,13 @@ export function timingSafeEqual(a: ArrayBufferView, b: ArrayBufferView): boolean
 }
 
 export {
-  KeyObject, createSecretKey, createPrivateKey, createPublicKey,
+  KeyObject, createSecretKey, createPrivateKey, createPublicKey, sign, verify, createSign, createVerify,
   generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
 };
 
 export default {
   randomBytes, randomFillSync, randomFill, randomUUID, createHash, createHmac, pbkdf2Sync, pbkdf2, timingSafeEqual, randomInt,
   getRandomValues, subtle, webcrypto, constants, hash, getHashes,
-  KeyObject, createSecretKey, createPrivateKey, createPublicKey,
+  KeyObject, createSecretKey, createPrivateKey, createPublicKey, sign, verify, createSign, createVerify,
   generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
 };

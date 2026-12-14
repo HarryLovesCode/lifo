@@ -539,6 +539,8 @@ describe('createPrivateKey / createPublicKey errors match Node', () => {
 			const theirs = real.createPrivateKey({ key: bad, format: 'der', type: 'pkcs8' }).export({ format: 'jwk' });
 			const jwk = mine.export({ format: 'jwk' }) as real.JsonWebKey;
 			expect(jwk.d, `byte ${i}`).toBe(theirs.d);
+			const sig = lifo.sign('sha256', Buffer.from('m'), mine);
+			expect(real.verify('sha256', Buffer.from('m'), { key: { kty: 'EC', crv: jwk.crv, x: jwk.x, y: jwk.y }, format: 'jwk' }, sig), `byte ${i}`).toBe(true);
 		}
 		expect(accepted).toBeLessThan(good.length / 2);
 		expect(() => createPublicKey({ key: good.subarray(0, good.length - 1), format: 'der', type: 'pkcs8' })).toThrow();
@@ -557,6 +559,7 @@ describe('what lifo does not support fails with a clear error', () => {
 			unsupportedError(() => createPrivateKey(pem), /Encrypted private keys/);
 			unsupportedError(() => createPrivateKey({ key: pem, passphrase: 'pw' }), /Encrypted private keys/);
 			unsupportedError(() => createPublicKey(pem), /Encrypted private keys/);
+			unsupportedError(() => lifo.sign('sha256', Buffer.from('x'), { key: pem, passphrase: 'pw' }), /Encrypted private keys/);
 		}
 	});
 
@@ -608,6 +611,7 @@ describe('what lifo does not support fails with a clear error', () => {
 		expect(e?.code).toBe('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM');
 		expect(e?.message).toMatch(/subtle\.exportKey/);
 		expect(() => createPublicKey(ck.publicKey)).toThrow(/KeyObject\.from\(CryptoKey\)/);
+		expect(() => lifo.sign('sha256', Buffer.from('x'), ck.privateKey)).toThrow(/KeyObject\.from\(CryptoKey\)/);
 		// The supported path: export through Web Crypto, then load the key.
 		const jwk = await globalThis.crypto.subtle.exportKey('jwk', ck.privateKey);
 		const key = createPrivateKey({ key: jwk, format: 'jwk' });
